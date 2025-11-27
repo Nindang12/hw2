@@ -21,6 +21,7 @@ from pyspark.sql.functions import (
     when,
     current_timestamp,
     max as spark_max,
+    struct,
 )
 from pyspark.sql.types import (
     StructType,
@@ -34,12 +35,12 @@ from pyspark.sql.types import (
 # Cấu hình
 # ========================
 
-KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "192.168.1.7:9092")
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "192.168.1.19:9092")
 KAFKA_EVENTS_TOPIC = os.getenv("KAFKA_EVENTS_TOPIC", "parking-events")
 KAFKA_STATE_TOPIC = os.getenv("KAFKA_STATE_TOPIC", "parking-state")
-SPARK_MASTER = os.getenv("SPARK_MASTER", "spark://192.168.1.7:7077")
+SPARK_MASTER = os.getenv("SPARK_MASTER", "spark://192.168.1.19:7077")
 CHECKPOINT_LOCATION = os.getenv(
-    "CHECKPOINT_LOCATION", "./checkpoints/parking_tier1_state"
+    "CHECKPOINT_LOCATION", "file:///home/haminhchien/hw2/checkpoints/parking_tier1_state"
 )
 
 # Schema cho dữ liệu sự kiện thô
@@ -83,6 +84,8 @@ def main():
     print(f"[Tier1] Bootstrap servers: {KAFKA_BOOTSTRAP}")
     print(f"[Tier1] Output topic (state): {KAFKA_STATE_TOPIC}")
     print(f"[Tier1] Checkpoint location: {CHECKPOINT_LOCATION}")
+    print(f"[Tier1] NOTE: If you see checkpoint incompatibility error, delete the checkpoint directory:")
+    print(f"[Tier1]   rm -rf {CHECKPOINT_LOCATION}")
 
     # UDF VIP
     is_vip_udf = udf(is_vip_location, BooleanType())
@@ -115,13 +118,26 @@ def main():
         "event_timestamp", from_unixtime(col("timestamp_unix")).cast("timestamp")
     )
 
+    # Sử dụng struct để lấy status_code tương ứng với timestamp_unix max
+    # Tạo struct với timestamp_unix làm key để max() sẽ chọn struct có timestamp lớn nhất
     state_stream = (
         parsed.withWatermark("event_timestamp", "10 minutes")
         .groupBy(col("location"), col("license_plate"))
         .agg(
-            spark_max("timestamp_unix").alias("latest_timestamp_unix"),
-            spark_max("status_code").alias("latest_status"),
-            spark_max("timestamp").alias("latest_timestamp_str"),
+            spark_max(
+                struct(
+                    col("timestamp_unix").alias("ts"),
+                    col("status_code").alias("status"),
+                    col("timestamp").alias("ts_str")
+                )
+            ).alias("latest")
+        )
+        .select(
+            col("location"),
+            col("license_plate"),
+            col("latest.ts").alias("latest_timestamp_unix"),
+            col("latest.status").alias("latest_status"),
+            col("latest.ts_str").alias("latest_timestamp_str"),
         )
         .withColumn("is_vip", is_vip_udf(col("location")))
         .withColumn(

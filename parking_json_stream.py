@@ -6,7 +6,7 @@ from enum import Enum
 from kafka import KafkaProducer
 import os
 
-BOOTSTRAP = os.getenv('KAFKA_BOOTSTRAP', '192.168.1.7:9092')
+BOOTSTRAP = os.getenv('KAFKA_BOOTSTRAP', '192.168.1.19:9092')
 TOPIC = os.getenv('KAFKA_TOPIC', 'parking-events')
 
 # Thời gian thực tế hơn (có thể override qua biến môi trường)

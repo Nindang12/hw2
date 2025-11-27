@@ -1,264 +1,351 @@
 """
-Tier2: Spark Structured Streaming - Tính phí đỗ xe (stateful)
-Tested OK với Spark 3.5.1 + Python 3.9+
+Tier2: Spark Structured Streaming - tính thời gian đỗ và phí đỗ xe với stateful session
 """
 
 import os
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, from_json, struct, to_json
 from pyspark.sql.types import (
-    StructType, StructField, StringType, LongType,
-    BooleanType, DoubleType, TimestampType
+    StructType, StructField, StringType, LongType, BooleanType, DoubleType
 )
-from pyspark.sql.streaming.state import GroupState, GroupStateTimeout
-from typing import Iterator, List, Dict, Any
-from pyspark.sql import Row
+from pyspark.sql.streaming.state import GroupState
 
 # ========================
 # Cấu hình
 # ========================
-KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "192.168.1.7:9092")
+
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "192.168.1.19:9092")
 KAFKA_STATE_TOPIC = os.getenv("KAFKA_STATE_TOPIC", "parking-state")
 KAFKA_OUTPUT_TOPIC = os.getenv("KAFKA_OUTPUT_TOPIC", "parking-processed")
-SPARK_MASTER = os.getenv("SPARK_MASTER", "spark://192.168.1.7:7077")
-CHECKPOINT_LOCATION = os.getenv("CHECKPOINT_LOCATION", "./checkpoints/tier2_billing")
+SPARK_MASTER = os.getenv("SPARK_MASTER", "spark://192.168.1.19:7077")
+CHECKPOINT_LOCATION = os.getenv("CHECKPOINT_LOCATION", "file:///home/haminhchien/hw2/checkpoints/tier2_billing")
 
 PRICE_PER_10MIN_BLOCK = float(os.getenv("PRICE_PER_10MIN_BLOCK", "5000"))
 VIP_PRICE_PER_10MIN_BLOCK = float(os.getenv("VIP_PRICE_PER_10MIN_BLOCK", "8000"))
 
 # Schema từ Tier1
 parking_state_schema = StructType([
-    StructField("timestamp", StringType(), True),
-    StructField("location", StringType(), True),
-    StructField("license_plate", StringType(), True),
-    StructField("status", StringType(), True),
-    StructField("is_occupied", BooleanType(), True),
-    StructField("is_vip", BooleanType(), True),
-    StructField("latest_timestamp_unix", LongType(), True),
-    StructField("processed_at", StringType(), True),
+    StructField("timestamp", StringType()),
+    StructField("location", StringType()),
+    StructField("license_plate", StringType()),
+    StructField("status", StringType()),
+    StructField("is_occupied", BooleanType()),
+    StructField("is_vip", BooleanType()),
+    StructField("latest_timestamp_unix", LongType()),
+    StructField("processed_at", StringType()),
 ])
 
 # ========================
 # Tính phí
 # ========================
-def calc_fee(parked_seconds: int, is_vip: bool) -> float:
-    if not parked_seconds or parked_seconds <= 0:
+def calc_fee(parked_seconds, is_vip):
+    if parked_seconds is None or parked_seconds <= 0:
         return 0.0
-    minutes = (parked_seconds + 59) // 60          # làm tròn lên phút
-    blocks = (minutes + 9) // 10                   # mỗi block 10 phút
+
+    minutes = (parked_seconds + 59) // 60
+    blocks = (minutes + 9) // 10
     price = VIP_PRICE_PER_10MIN_BLOCK if is_vip else PRICE_PER_10MIN_BLOCK
     return float(blocks * price)
-
-# ========================
-# Stateful processing function (CHỈNH SỬA CHÍNH Ở ĐÂY)
-# ========================
-def process_parking_events(
-    key: tuple,                                   # (location, license_plate)
-    inputs: Iterator[Row],
-    old_state: GroupState
-) -> Iterator[Dict[str, Any]]:
-
-    location, license_plate = key
-
-    # --- Khôi phục state cũ ---
-    if old_state.exists():
-        state = old_state.get()
-    else:
-        state = {
-            "enter_ts": None,      # timestamp khi vào bãi (unix seconds)
-            "is_vip": False,
-            "session_open": False
-        }
-
-    results: List[Dict[str, Any]] = []
-
-    # Duyệt từng event theo thứ tự thời gian (Spark đã sort theo processing time, nhưng để chắc chắn)
-    events = sorted(inputs, key=lambda r: r.latest_timestamp_unix or 0)
-
-    for row in events:
-        status = row.status
-        ts_unix = row.latest_timestamp_unix or 0
-        is_vip = bool(row.is_vip)
-
-        # Cập nhật thông tin VIP mới nhất (có thể thay đổi trong phiên)
-        state["is_vip"] = is_vip
-
-        if status in ("ENTERING", "PARKED"):
-            # Bắt đầu phiên đỗ mới nếu chưa có
-            if not state["session_open"]:
-                state["enter_ts"] = ts_unix
-                state["session_open"] = True
-
-        elif status == "MOVING":
-            # Xe đang di chuyển trong bãi → vẫn tính là đang đỗ
-            if not state["session_open"]:
-                state["enter_ts"] = ts_unix
-                state["session_open"] = True
-
-            # Có thể xuất hóa đơn tạm thời tại đây nếu muốn
-            # (ở đây mình không xuất khi MOVING, chỉ khi EXITING)
-
-        elif status == "EXITING":
-            # Tính phí khi xe ra khỏi bãi
-            parked_seconds = (ts_unix - state["enter_ts"]) if state["session_open"] and state["enter_ts"] else 0
-            fee = calc_fee(parked_seconds, state["is_vip"])
-
-            results.append({
-                "timestamp": row.timestamp,
-                "location": location,
-                "license_plate": license_plate,
-                "status": "BILLED",                     # đánh dấu đã tính tiền
-                "is_occupied": False,
-                "is_vip": state["is_vip"],
-                "parked_duration_seconds": parked_seconds,
-                "parked_duration_minutes": round(parked_seconds / 60.0, 2),
-                "price_per_block": VIP_PRICE_PER_10MIN_BLOCK if state["is_vip"] else PRICE_PER_10MIN_BLOCK,
-                "total_fee_vnd": fee,
-                "processed_at": row.processed_at
-            })
-
-            # Đóng phiên và xóa state
-            state["session_open"] = False
-            state["enter_ts"] = None
-            old_state.remove()          # xóa state hoàn toàn
-            old_state.update(state)
-            continue  # không cần set timeout nữa vì đã remove
-
-        # Các trạng thái khác (IDLE, UNKNOWN,...) bỏ qua hoặc log
-
-    # --- Cập nhật state nếu phiên vẫn đang mở ---
-    if state["session_open"]:
-        old_state.update(state)
-        # Timeout sau 30 phút không có event mới → tự động đóng phiên (tránh leak state)
-        old_state.setTimeoutDuration("30 minutes")
-    else:
-        old_state.remove()
-
-    return iter(results)
 
 # ========================
 # Spark Session
 # ========================
 def create_spark_session():
-    return (SparkSession.builder
-            .appName("Tier2_ParkingBilling")
-            .master(SPARK_MASTER)
-            .config("spark.sql.streaming.checkpointLocation", CHECKPOINT_LOCATION)
-            .config("spark.sql.adaptive.enabled", "true")
-            .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
-            .getOrCreate())
+    spark = (
+        SparkSession.builder
+        .appName("Tier2Billing")
+        .master(SPARK_MASTER)
+        .config("spark.sql.streaming.checkpointLocation", CHECKPOINT_LOCATION)
+        .config("spark.sql.adaptive.enabled", "false")   # Tắt Adaptive cho streaming
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
 
 # ========================
-# Main
+# Xử lý stateful
 # ========================
-def process_parking_events_rdd(
-    key: tuple,
-    iterator: Iterator[Row],
-    state: GroupState
-) -> Iterator[dict]:
-
+def process_parking(key, values, state):
     location, license_plate = key
-    events = sorted(list(iterator), key=lambda x: x.latest_timestamp_unix or 0)
 
-    # Khôi phục state
-    if state.exists():
+    # Load state
+    if state.exists:  # exists là property, không phải method
         st = state.get()
     else:
-        st = {"enter_ts": None, "is_vip": False, "session_open": False}
+        st = {
+            "enter_timestamp": None,
+            "is_vip": False,
+            "session_open": False
+        }
 
     results = []
 
-    for row in events:
-        ts = row.latest_timestamp_unix or 0
-        status = row.status
-        is_vip = bool(row.is_vip)
-        st["is_vip"] = is_vip
+    # Ensure values is list (fix for it being generator sometimes in PySpark)
+    sorted_values = sorted(list(values), key=lambda r: getattr(r, 'latest_timestamp_unix', 0) or 0)
+    
+    # Debug: Log số lượng events được xử lý
+    # print(f"[DEBUG] Processing {len(sorted_values)} events for {location}/{license_plate}")
 
+    for row in sorted_values:
+        status = row.status
+        ts_unix = row.latest_timestamp_unix or 0
+        is_vip = row.is_vip
+
+        # ============ ENTERING or PARKED ============
         if status in ("ENTERING", "PARKED"):
             if not st["session_open"]:
-                st["enter_ts"] = ts
+                st["enter_timestamp"] = ts_unix
+                st["session_open"] = True
+                # Debug: Log khi bắt đầu session mới
+                # print(f"[DEBUG] New session started: {location}/{license_plate} at {ts_unix}")
+
+            st["is_vip"] = is_vip
+            state.update(st)
+            state.setTimeoutDuration("30 minutes")  # Timeout is set via API
+            
+            # Tùy chọn: Có thể xuất thông tin tạm thời ngay cả khi chỉ có PARKED
+            # (Uncomment nếu muốn thấy output ngay khi PARKED)
+            # if status == "PARKED" and st["enter_timestamp"] is not None:
+            #     parked = ts_unix - st["enter_timestamp"]
+            #     fee = calc_fee(parked, st["is_vip"])
+            #     results.append({
+            #         "timestamp": row.timestamp,
+            #         "location": location,
+            #         "license_plate": license_plate,
+            #         "status": "PARKED",
+            #         "is_occupied": row.is_occupied,
+            #         "is_vip": st["is_vip"],
+            #         "parked_duration_seconds": parked,
+            #         "parked_duration_minutes": parked / 60.0 if parked is not None else 0.0,
+            #         "price_per_block": VIP_PRICE_PER_10MIN_BLOCK if st["is_vip"] else PRICE_PER_10MIN_BLOCK,
+            #         "total_fee_vnd": fee,
+            #         "processed_at": row.processed_at
+            #     })
+
+        # ============ MOVING ============
+        elif status == "MOVING":
+            if not st["session_open"]:
+                st["enter_timestamp"] = ts_unix
                 st["session_open"] = True
 
-        elif status == "EXITING":
-            parked = (ts - st["enter_ts"]) if st["session_open"] and st["enter_ts"] else 0
+            st["is_vip"] = is_vip
+            state.update(st)
+
+            if st["enter_timestamp"] is not None:
+                parked = ts_unix - st["enter_timestamp"]
+            else:
+                parked = 0
+
             fee = calc_fee(parked, st["is_vip"])
 
             results.append({
                 "timestamp": row.timestamp,
                 "location": location,
                 "license_plate": license_plate,
-                "status": "BILLED",
-                "is_occupied": False,
+                "status": status,
+                "is_occupied": row.is_occupied,
                 "is_vip": st["is_vip"],
                 "parked_duration_seconds": parked,
-                "parked_duration_minutes": round(parked / 60.0, 2),
+                "parked_duration_minutes": parked / 60.0 if parked is not None else 0.0,
                 "price_per_block": VIP_PRICE_PER_10MIN_BLOCK if st["is_vip"] else PRICE_PER_10MIN_BLOCK,
                 "total_fee_vnd": fee,
                 "processed_at": row.processed_at
             })
 
-            # Đóng phiên
-            st["session_open"] = False
-            st["enter_ts"] = None
-            state.remove()
+        # ============ EXITING ============
+        elif status == "EXITING":
+            if st["session_open"] and st["enter_timestamp"] is not None:
+                parked = ts_unix - st["enter_timestamp"]
+            else:
+                parked = 0
 
-    # Nếu vẫn đang đỗ → giữ state
+            fee = calc_fee(parked, is_vip)
+
+            results.append({
+                "timestamp": row.timestamp,
+                "location": location,
+                "license_plate": license_plate,
+                "status": status,
+                "is_occupied": row.is_occupied,
+                "is_vip": is_vip,
+                "parked_duration_seconds": parked,
+                "parked_duration_minutes": parked / 60.0 if parked is not None else 0.0,
+                "price_per_block": VIP_PRICE_PER_10MIN_BLOCK if is_vip else PRICE_PER_10MIN_BLOCK,
+                "total_fee_vnd": fee,
+                "processed_at": row.processed_at
+            })
+
+            state.remove()
+            return results
+
+    # Giữ state
     if st["session_open"]:
         state.update(st)
         state.setTimeoutDuration("30 minutes")
 
-    return iter(results)
+    return results
+
+# ========================
+# Main
+# ========================
 def main():
-    from pyspark.rdd import RDD
     spark = create_spark_session()
-    spark.sparkContext.setLogLevel("WARN")
 
-    # Đọc từ Kafka
-    raw = (spark.readStream
-           .format("kafka")
-           .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
-           .option("subscribe", KAFKA_STATE_TOPIC)
-           .option("startingOffsets", "earliest")
-           .option("failOnDataLoss", "false")
-           .load())
+    print(f"[Tier2] Starting from Kafka topic: {KAFKA_STATE_TOPIC}")
+    print(f"[Tier2] Bootstrap servers: {KAFKA_BOOTSTRAP}")
+    print(f"[Tier2] Output topic: {KAFKA_OUTPUT_TOPIC}")
+    print(f"[Tier2] Checkpoint location: {CHECKPOINT_LOCATION}")
 
-    events = (raw
-              .select(from_json(col("value").cast("string"), parking_state_schema).alias("data"))
-              .select("data.*")
-              .filter(col("location").isNotNull() & col("license_plate").isNotNull()))
+    # Read Kafka
+    kafka_df = (
+        spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
+        .option("subscribe", KAFKA_STATE_TOPIC)
+        .option("startingOffsets", "earliest")  # Đổi thành earliest để đọc tất cả dữ liệu
+        .option("failOnDataLoss", "false")
+        .load()
+    )
 
-    # Stateful processing
-    billed = (events
-          .rdd                                  # ← CHUYỂN THÀNH RDD ĐÂY LÀ CHÌA KHÓA!
-          .map(lambda row: ( (row.location, row.license_plate), row ))  # tạo key-value
-          .mapGroupsWithState(
-              GroupStateTimeout.ProcessingTimeTimeout()
-          )(process_parking_events_rdd)         # hàm phải viết lại một chút
-          .toDF()                               # chuyển lại thành DataFrame nếu cần
-          .selectExpr("*", "value.*").drop("value"))  # unpack kết quả
+    event_df = kafka_df.select(
+        from_json(col("value").cast("string"), parking_state_schema).alias("data")
+    ).select("data.*")
 
-    # Debug console
-    console_query = (billed_stream.writeStream
-                     .format("console")
-                     .option("truncate", False)
-                     .outputMode("update")
-                     .start())
+    # Filter out rows with null location or license_plate to avoid None keys
+    event_df = event_df.filter(
+        (col("location").isNotNull()) & (col("license_plate").isNotNull())
+    )
+    
+    # Debug: Thêm console output để xem dữ liệu vào
+    debug_query = (
+        event_df.writeStream
+        .format("console")
+        .option("truncate", "false")
+        .option("numRows", 20)
+        .trigger(processingTime="10 seconds")
+        .start()
+    )
+    print("[Tier2] Debug: Input events console output enabled")
 
-    # Ghi ra Kafka topic mới
-    kafka_output = (billed_stream
-                    .select(
-                        col("location").cast("string").alias("key"),
-                        to_json(struct("*")).alias("value")
-                    )
-                    .writeStream
-                    .format("kafka")
-                    .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
-                    .option("topic", KAFKA_OUTPUT_TOPIC)
-                    .option("checkpointLocation", f"{CHECKPOINT_LOCATION}/kafka_out")
-                    .outputMode("update")
-                    .start())
+    # Group by key và sử dụng applyInPandasWithState
+    # Trong Spark Structured Streaming, cần dùng groupBy với columns và applyInPandasWithState
+    from pyspark.sql.streaming.state import GroupStateTimeout
+    from pyspark.sql import Row
+    import pandas as pd
+    
+    # Định nghĩa output schema
+    output_schema = StructType([
+        StructField("timestamp", StringType()),
+        StructField("location", StringType()),
+        StructField("license_plate", StringType()),
+        StructField("status", StringType()),
+        StructField("is_occupied", BooleanType()),
+        StructField("is_vip", BooleanType()),
+        StructField("parked_duration_seconds", LongType()),
+        StructField("parked_duration_minutes", DoubleType()),
+        StructField("price_per_block", DoubleType()),
+        StructField("total_fee_vnd", DoubleType()),
+        StructField("processed_at", StringType()),
+    ])
+    
+    # State schema
+    state_schema = StructType([
+        StructField("enter_timestamp", LongType()),
+        StructField("is_vip", BooleanType()),
+        StructField("session_open", BooleanType()),
+    ])
+    
+    # Function cho applyInPandasWithState
+    # applyInPandasWithState nhận: key (tuple hoặc pandas DataFrame), values (pandas DataFrame), state (GroupState)
+    def process_parking_pandas(key, values_df, state):
+        """Function cho applyInPandasWithState - nhận key (tuple) và values (pandas DataFrame)"""
+        # Xử lý key - có thể là tuple hoặc DataFrame
+        if isinstance(key, tuple):
+            # key là tuple (location, license_plate)
+            location, license_plate = key
+            key_tuple = (location, license_plate)
+        elif isinstance(key, pd.DataFrame):
+            # key là DataFrame (trường hợp này ít xảy ra)
+            if len(key) == 0:
+                yield pd.DataFrame(columns=[field.name for field in output_schema.fields])
+                return
+            location = key.iloc[0]['location']
+            license_plate = key.iloc[0]['license_plate']
+            key_tuple = (location, license_plate)
+        else:
+            # Fallback: thử lấy từ attributes
+            location = getattr(key, 'location', None)
+            license_plate = getattr(key, 'license_plate', None)
+            if location is None or license_plate is None:
+                yield pd.DataFrame(columns=[field.name for field in output_schema.fields])
+                return
+            key_tuple = (location, license_plate)
+        
+        # Chuyển values_df thành list of Row objects
+        if not isinstance(values_df, pd.DataFrame) or len(values_df) == 0:
+            # Nếu không có values, chỉ update state nếu cần
+            if state.exists:  # exists là property, không phải method
+                st = state.get()
+                if st["session_open"]:
+                    state.update(st)
+                    state.setTimeoutDuration("30 minutes")
+            yield pd.DataFrame(columns=[field.name for field in output_schema.fields])
+            return
+        
+        # Chuyển pandas DataFrame thành list of Row objects
+        rows = [Row(**row.to_dict()) for _, row in values_df.iterrows()]
+        
+        # Gọi hàm xử lý chính
+        results = process_parking(key_tuple, iter(rows), state)
+        
+        # Chuyển kết quả thành pandas DataFrame và yield
+        if results:
+            yield pd.DataFrame(results)
+        else:
+            yield pd.DataFrame(columns=[field.name for field in output_schema.fields])
+    
+    # Sử dụng groupBy với columns và applyInPandasWithState
+    grouped = (
+        event_df.groupBy(col("location"), col("license_plate"))
+        .applyInPandasWithState(
+            func=process_parking_pandas,
+            outputStructType=output_schema,
+            stateStructType=state_schema,
+            outputMode="update",
+            timeoutConf=GroupStateTimeout.ProcessingTimeTimeout
+        )
+    )
 
-    spark.streams.awaitAnyTermination()
+    # Console debug
+    console = (
+        grouped.writeStream.outputMode("update")
+        .format("console")
+        .option("truncate", "false")
+        .option("numRows", 50)
+        .start()
+    )
+
+    # ===== Kafka output =====
+    out_df = grouped.select(
+        col("location").cast("string").alias("key"),
+        to_json(struct("*")).alias("value")
+    )
+
+    kafka_out = (
+        out_df.writeStream.outputMode("update")
+        .format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP)
+        .option("topic", KAFKA_OUTPUT_TOPIC)
+        .option("checkpointLocation", f"{CHECKPOINT_LOCATION}/kafka_out")
+        .start()
+    )
+
+    try:
+        spark.streams.awaitAnyTermination()
+    except KeyboardInterrupt:
+        print("Stopping Spark Streaming...")
+        debug_query.stop()
+        console.stop()
+        kafka_out.stop()
 
 if __name__ == "__main__":
     main()

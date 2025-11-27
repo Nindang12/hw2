@@ -16,7 +16,7 @@ from kafka import KafkaConsumer
 import uuid
 
 # Cấu hình
-KAFKA_BOOTSTRAP = os.getenv('KAFKA_BOOTSTRAP', '192.168.1.7:9092')
+KAFKA_BOOTSTRAP = os.getenv('KAFKA_BOOTSTRAP', '192.168.1.19:9092')  # Sửa để khớp với các service khác
 KAFKA_INPUT_TOPIC = os.getenv('KAFKA_OUTPUT_TOPIC', 'parking-processed')  # Topic từ Spark
 PRICE_PER_10MIN_BLOCK = float(os.getenv('PRICE_PER_10MIN_BLOCK', '5000'))
 VIP_PRICE_PER_10MIN_BLOCK = float(os.getenv('VIP_PRICE_PER_10MIN_BLOCK', '8000'))
@@ -168,21 +168,36 @@ def kafka_consumer_loop():
                 group_id="parking-ui-service"
             )
             print(f"Kafka consumer started, listening on {KAFKA_INPUT_TOPIC}")
+            print(f"Bootstrap servers: {KAFKA_BOOTSTRAP}")
             
+            # Kiểm tra xem topic có tồn tại không
+            try:
+                topics = consumer.list_consumer_group_offsets()
+                print(f"Available topics: {consumer.topics()}")
+            except Exception as e:
+                print(f"Warning: Could not list topics: {e}")
+            
+            message_count = 0
             while True:
                 try:
                     for msg in consumer:
+                        message_count += 1
                         try:
                             data = msg.value
                             # Spark output có thể là JSON string hoặc dict
                             if isinstance(data, str):
                                 data = json.loads(data)
+                            
+                            print(f"[UI] Received message #{message_count}: {data.get('status', 'UNKNOWN')} - {data.get('location', 'N/A')}/{data.get('license_plate', 'N/A')}")
                             handle_spark_output(data)
                         except Exception as e:
                             print(f"Error processing message: {e}")
                             import traceback
                             traceback.print_exc()
                     time.sleep(0.1)
+                    if message_count == 0:
+                        print(f"[UI] Waiting for messages from {KAFKA_INPUT_TOPIC}... (no messages received yet)")
+                        time.sleep(5)  # Đợi lâu hơn nếu chưa có message
                 except Exception as e:
                     print(f"Consumer error: {e}")
                     time.sleep(5)
