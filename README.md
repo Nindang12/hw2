@@ -76,3 +76,4 @@ Sau khi chạy, mở trình duyệt và truy cập:
 - Nếu Spark không kết nối được, sẽ tự động fallback về KafkaConsumer sau 3 lần thử
 
 # hw2
+# hw2
